@@ -59,9 +59,53 @@ import sys
 import re
 import subprocess
 import ipaddress
+import stat
 from typing import Pattern
 
 IP_WAS_REPLACED: bool = False
+
+
+def secure_update_open(filename: str, mode: str):
+    """Open a root-managed update without trusting home-directory paths."""
+    if not filename.startswith("/home/"):
+        return open(filename, mode, encoding="utf-8", errors="surrogateescape")
+
+    if mode == "r":
+        final_flags = os.O_RDONLY
+    elif mode == "w":
+        final_flags = os.O_WRONLY
+    else:
+        raise ValueError("unsupported mode")
+
+    nofollow_flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | nofollow_flags
+    parts = filename.split("/")
+    if any(part in ("", ".", "..") for part in parts[1:]):
+        raise OSError(f"Unsafe path components: '{filename}'")
+
+    dir_fd = os.open("/", directory_flags)
+    file_fd = -1
+    try:
+        for part in parts[1:-1]:
+            next_fd = os.open(part, directory_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        file_fd = os.open(parts[-1], final_flags | nofollow_flags, dir_fd=dir_fd)
+        file_stat = os.fstat(file_fd)
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_uid == 0:
+            raise OSError(f"Unsafe home-directory update target: '{filename}'")
+        if mode == "w":
+            os.ftruncate(file_fd, 0)
+        file_object = os.fdopen(file_fd, mode, encoding="utf-8", errors="surrogateescape")
+        file_fd = -1
+        return file_object
+    finally:
+        os.close(dir_fd)
+        if file_fd >= 0:
+            try:
+                os.close(file_fd)
+            except OSError:
+                pass
 
 WHONIX_GATEWAY_IP4_ETH1_SAVE_FILE: str = (
     "/var/cache/qubes-whonix/whonix-ip-gateway"
@@ -230,9 +274,7 @@ def replace_ip(
         if not os.path.exists(filename):
             continue
         try:
-            with open(
-                filename, "r", encoding="utf-8", errors="surrogateescape"
-            ) as infile:
+            with secure_update_open(filename, "r") as infile:
                 text: str = infile.read()
         except IOError:
             print(
@@ -251,7 +293,7 @@ def replace_ip(
 
         if text != replaced_text:
             try:
-                with open(filename, "w", encoding="utf-8") as outfile:
+                with secure_update_open(filename, "w") as outfile:
                     outfile.write(replaced_text)
                 replaced = True
                 print(
